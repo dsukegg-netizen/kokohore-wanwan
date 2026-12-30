@@ -1,0 +1,2005 @@
+/* =====================================================================
+   0. iPhone Safari 意図しない画面拡大防止 & Service Worker 登録
+   ===================================================================== */
+document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("gesturechange", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("gestureend", (e) => e.preventDefault(), { passive: false });
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {
+      // Service Worker 登録失敗時は通常動作を継続
+    });
+  });
+}
+
+/* =====================================================================
+   1. ループするチップチューンBGM＆効果音（Web Audio API）
+   ===================================================================== */
+let audioCtx = null;
+let isMuted = false;
+let bgmStarted = false;
+let bgmStep = 0;
+
+const BGM_MELODY = [
+  523.25, 0, 659.25, 783.99, 659.25, 0, 587.33, 523.25,
+  440.00, 0, 523.25, 659.25, 587.33, 0, 392.00, 0,
+  523.25, 0, 659.25, 783.99, 880.00, 0, 783.99, 659.25,
+  587.33, 0, 659.25, 523.25, 523.25, 0, 0, 0
+];
+const BGM_BASS = [
+  130.81, 0, 0, 0, 130.81, 0, 0, 0,
+  110.00, 0, 0, 0, 196.00, 0, 0, 0,
+  174.61, 0, 0, 0, 130.81, 0, 0, 0,
+  146.83, 0, 196.00, 0, 130.81, 0, 0, 0
+];
+
+function ensureAudioContext() {
+  try {
+    if (!audioCtx) {
+      const AudioCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtor) return null;
+      audioCtx = new AudioCtor();
+    }
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  } catch (err) {
+    return null;
+  }
+}
+
+function playTone(freq, duration, type, volume, slideTo = null) {
+  if (isMuted || freq <= 0) return;
+  const ctx = ensureAudioContext();
+  if (!ctx || ctx.state !== "running") return;
+  try {
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const safeVol = Math.max(0.001, Math.min(0.45, volume));
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (slideTo) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), now + duration);
+    }
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(safeVol, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + duration + 0.02);
+  } catch (err) {
+    // オーディオ制限や一時的なエラーを安全に無視
+  }
+}
+
+function getDistanceVolumeScale(worldPos) {
+  if (!worldPos || !camera || !camera.position) return 1.5;
+  const dx = (worldPos.x || 0) - camera.position.x;
+  const dy = (worldPos.y || 0) - camera.position.y;
+  const dz = (worldPos.z || 0) - camera.position.z;
+  const dist = Math.hypot(dx, dy, dz);
+  const nearDist = 4.5;
+  const farDist = 34.0;
+  if (dist <= nearDist) return 1.85;
+  if (dist >= farDist) return 0.32;
+  const ratio = (dist - nearDist) / (farDist - nearDist);
+  return 1.85 - ratio * (1.85 - 0.32);
+}
+
+function startBGM() {
+  if (bgmStarted) return;
+  bgmStarted = true;
+  ensureAudioContext();
+  setInterval(() => {
+    if (isMuted || !audioCtx || audioCtx.state !== "running") return;
+    const m = BGM_MELODY[bgmStep % BGM_MELODY.length];
+    const b = BGM_BASS[bgmStep % BGM_BASS.length];
+    if (m > 0) playTone(m, 0.2, "triangle", 0.052);
+    if (b > 0) playTone(b, 0.32, "sine", 0.062);
+    bgmStep++;
+  }, 240);
+}
+
+const sfx = {
+  coin: (worldPos = null, isAuto = false) => {
+    const distScale = getDistanceVolumeScale(worldPos);
+    const autoScale = isAuto ? 0.92 : 1.0;
+    const vol = 0.08 * distScale * autoScale;
+    playTone(988, 0.07, "square", vol);
+    setTimeout(() => playTone(1319, 0.1, "square", vol), 55);
+  },
+  trash: (worldPos = null, isAuto = false) => {
+    const distScale = getDistanceVolumeScale(worldPos);
+    const autoScale = isAuto ? 0.92 : 1.0;
+    const vol = 0.105 * distScale * autoScale;
+    playTone(230, 0.09, "sawtooth", vol, 125);
+    setTimeout(() => playTone(145, 0.14, "square", vol * 0.85, 68), 65);
+  },
+  buy: () => {
+    playTone(523, 0.06, "square", 0.075);
+    setTimeout(() => playTone(659, 0.06, "square", 0.075), 55);
+    setTimeout(() => playTone(784, 0.1, "triangle", 0.09), 110);
+  },
+  star: () => {
+    [659, 784, 988, 1319, 1568].forEach((n, i) => {
+      setTimeout(() => playTone(n, 0.12, "triangle", 0.12), i * 48);
+    });
+  },
+  error: () => {
+    playTone(155, 0.09, "square", 0.06, 110);
+  }
+};
+
+/* =====================================================================
+   2. ゲーム状態＆自己ベスト保存（localStorage）
+   ===================================================================== */
+const BEST_KEY = "voxel_dog_clicker_best_v5";
+
+function loadBestScore() {
+  try {
+    const saved = Number(localStorage.getItem(BEST_KEY) || 10);
+    return Number.isFinite(saved) && saved > 10 ? Math.floor(saved) : 10;
+  } catch (err) {
+    return 10;
+  }
+}
+
+function saveBestScore(val) {
+  try {
+    localStorage.setItem(BEST_KEY, String(Math.max(0, Math.floor(val))));
+  } catch (err) {
+    // ストレージ制限環境では無視
+  }
+}
+
+const state = {
+  money: 10,
+  best: loadBestScore(),
+  coinValue: 10,
+  dogCount: 1,
+  autoCount: 0,
+  trashChance: 0.25,
+  luckLevel: 1,
+  prices: {
+    coin: 100,
+    dog: 700,
+    auto: 2500,
+    acc: 50,
+    luck: 200
+  }
+};
+
+function getShootingStarSpawnInterval(luckLevel) {
+  const effectiveLuck = Math.max(0, (Number.isFinite(luckLevel) ? luckLevel : 1) - 1);
+  const baseInterval = 180;
+  const minInterval = 15;
+  const decayRate = 0.22;
+  const scaled = minInterval + (baseInterval - minInterval) * Math.exp(-decayRate * effectiveLuck);
+  const jitter = 0.9 + Math.random() * 0.2;
+  return Math.max(minInterval, Math.min(baseInterval * 1.05, scaled * jitter));
+}
+
+/* =====================================================================
+   3. Three.js 初期化＆落ち着いた夜空・照明セットアップ
+   ===================================================================== */
+const container = document.getElementById("canvas-container");
+const fallbackBanner = document.getElementById("fallback-banner");
+const fallbackReason = document.getElementById("fallback-reason");
+
+function showFallback(msg) {
+  if (fallbackReason && msg) fallbackReason.textContent = msg;
+  if (fallbackBanner) fallbackBanner.style.display = "flex";
+}
+
+document.getElementById("retry-btn").addEventListener("click", () => {
+  window.location.reload();
+});
+
+if (typeof THREE === "undefined") {
+  showFallback("Three.jsライブラリを読み込めませんでした。ネットワーク接続を確認して再読み込みしてください。");
+  throw new Error("THREE is undefined");
+}
+
+let scene, camera, renderer;
+try {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0b101b);
+  scene.fog = new THREE.FogExp2(0x0b101b, 0.008);
+
+  const initW = Math.max(1, window.innerWidth);
+  const initH = Math.max(1, window.innerHeight);
+  camera = new THREE.PerspectiveCamera(45, initW / initH, 0.25, 260);
+
+  renderer = new THREE.WebGLRenderer({
+    antialias: true,
+    logarithmicDepthBuffer: true,
+    powerPreference: "default"
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(initW, initH);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  container.innerHTML = "";
+  container.appendChild(renderer.domElement);
+} catch (err) {
+  showFallback("WebGLレンダラーの起動に失敗しました。ブラウザの設定をご確認ください。");
+  throw err;
+}
+
+const ambientLight = new THREE.AmbientLight(0x889ec2, 0.52);
+scene.add(ambientLight);
+
+const hemiLight = new THREE.HemisphereLight(0x4c658c, 0x182b15, 0.6);
+scene.add(hemiLight);
+
+const dirLight = new THREE.DirectionalLight(0xebd5a7, 0.66);
+dirLight.position.set(16, 26, 14);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.width = 1024;
+dirLight.shadow.mapSize.height = 1024;
+dirLight.shadow.camera.near = 2;
+dirLight.shadow.camera.far = 95;
+const shadowBound = 26;
+dirLight.shadow.camera.left = -shadowBound;
+dirLight.shadow.camera.right = shadowBound;
+dirLight.shadow.camera.top = shadowBound;
+dirLight.shadow.camera.bottom = -shadowBound;
+scene.add(dirLight);
+
+const starPositions = [];
+for (let s = 0; s < 140; s++) {
+  const sx = (Math.random() - 0.5) * 95;
+  const sy = 5 + Math.random() * 28;
+  const sz = -10 - Math.random() * 45;
+  starPositions.push(sx, sy, sz);
+}
+const starGeo = new THREE.BufferGeometry();
+starGeo.setAttribute("position", new THREE.Float32BufferAttribute(starPositions, 3));
+const starMat = new THREE.PointsMaterial({ color: 0xb2c3de, size: 0.3, transparent: true, opacity: 0.58 });
+const skyStars = new THREE.Points(starGeo, starMat);
+scene.add(skyStars);
+
+const clouds = [];
+const cloudMat = new THREE.MeshLambertMaterial({ color: 0x223047, flatShading: true });
+function createCloud(x, y, z, scale = 1) {
+  const g = new THREE.Group();
+  const blocks = [
+    [0, 0, 0, 2.3, 0.85, 1.4],
+    [-1.15, -0.2, 0, 1.45, 0.65, 1.15],
+    [1.15, -0.2, 0.1, 1.45, 0.65, 1.15],
+    [0.2, 0.52, 0, 1.25, 0.65, 1.05]
+  ];
+  blocks.forEach(([bx, by, bz, w, h, d]) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), cloudMat);
+    m.position.set(bx, by, bz);
+    g.add(m);
+  });
+  g.position.set(x, y, z);
+  g.scale.setScalar(scale);
+  scene.add(g);
+  clouds.push({ mesh: g, speed: 0.32 + Math.random() * 0.3 });
+}
+createCloud(-16, 9.5, -18, 1.2);
+createCloud(8, 11.5, -24, 1.45);
+createCloud(20, 8.5, -15, 1.05);
+createCloud(-5, 12.5, -29, 1.35);
+
+/* =====================================================================
+   4. 「ここ！」吹き出し＆フローティングテキスト用スプライト
+   ===================================================================== */
+function makeSpeechBubbleTexture() {
+  const c = document.createElement("canvas");
+  c.width = 160;
+  c.height = 92;
+  const ctx = c.getContext("2d");
+
+  ctx.fillStyle = "#0f172a";
+  ctx.fillRect(16, 8, 128, 60);
+  ctx.fillRect(10, 14, 140, 48);
+  ctx.fillRect(68, 68, 24, 10);
+  ctx.fillRect(74, 78, 12, 8);
+
+  ctx.fillStyle = "#f4efe2";
+  ctx.fillRect(18, 12, 124, 52);
+  ctx.fillRect(14, 16, 132, 44);
+  ctx.fillRect(72, 64, 16, 12);
+
+  ctx.fillStyle = "#1e293b";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 40px 'DotGothic16', 'Inter', sans-serif";
+  ctx.fillText("ここ！", 82, 40);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  return tex;
+}
+const HERE_TEXTURE = makeSpeechBubbleTexture();
+
+function makeFloatingTextTexture(text, color = "#fde68a") {
+  const c = document.createElement("canvas");
+  c.width = 256;
+  c.height = 64;
+  const ctx = c.getContext("2d");
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 36px 'DotGothic16', 'Inter', sans-serif";
+  ctx.lineWidth = 7;
+  ctx.strokeStyle = "#0b101b";
+  ctx.strokeText(text, 128, 32);
+  ctx.fillStyle = color;
+  ctx.fillText(text, 128, 32);
+  const tex = new THREE.CanvasTexture(c);
+  tex.magFilter = THREE.NearestFilter;
+  return tex;
+}
+
+/* =====================================================================
+   5. 拡張するボクセル草原アイランド（Zファイティング対策済み）
+   ===================================================================== */
+const islandGroup = new THREE.Group();
+scene.add(islandGroup);
+
+const grassMatA = new THREE.MeshLambertMaterial({ color: 0x26693d, flatShading: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+const grassMatB = new THREE.MeshLambertMaterial({ color: 0x1c522f, flatShading: true, polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2 });
+const dirtMat = new THREE.MeshLambertMaterial({ color: 0x422817, flatShading: true, polygonOffset: true, polygonOffsetFactor: 4, polygonOffsetUnits: 4 });
+const tuftMat = new THREE.MeshLambertMaterial({ color: 0x143f23, flatShading: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+const flowerMat = new THREE.MeshLambertMaterial({ color: 0xb8a34c, flatShading: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+
+let currentIslandRadius = 4;
+
+function getTargetIslandRadius(dogCount) {
+  return Math.min(15, 4 + Math.floor(Math.sqrt(Math.max(0, dogCount - 1)) * 1.55));
+}
+
+function addVoxelTree(x, z) {
+  const g = new THREE.Group();
+  const trunk = new THREE.Mesh(
+    new THREE.BoxGeometry(0.38, 1.0, 0.38),
+    new THREE.MeshLambertMaterial({ color: 0x352012, flatShading: true })
+  );
+  trunk.position.y = 0.6;
+  trunk.castShadow = true;
+  g.add(trunk);
+
+  const leafMat = new THREE.MeshLambertMaterial({ color: 0x134225, flatShading: true });
+  const crown1 = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.7, 1.1), leafMat);
+  crown1.position.y = 1.25;
+  crown1.castShadow = true;
+  const crown2 = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.55, 0.75), leafMat);
+  crown2.position.y = 1.75;
+  crown2.castShadow = true;
+  g.add(crown1, crown2);
+  g.position.set(x, 0, z);
+  islandGroup.add(g);
+}
+
+function rebuildIsland(radius) {
+  while (islandGroup.children.length > 0) {
+    const obj = islandGroup.children.pop();
+    if (obj.geometry) obj.geometry.dispose();
+  }
+  currentIslandRadius = radius;
+  const size = radius * 2;
+
+  const baseMesh = new THREE.Mesh(new THREE.BoxGeometry(size, 2.2, size), dirtMat);
+  baseMesh.position.y = -1.24;
+  baseMesh.receiveShadow = true;
+  islandGroup.add(baseMesh);
+
+  const tileGeo = new THREE.BoxGeometry(1, 0.24, 1);
+  const tilesA = [];
+  const tilesB = [];
+  const tufts = [];
+  const flowers = [];
+
+  for (let x = -radius; x < radius; x++) {
+    for (let z = -radius; z < radius; z++) {
+      const isA = Math.abs(x + z) % 2 === 0;
+      (isA ? tilesA : tilesB).push({ x: x + 0.5, z: z + 0.5 });
+      const hash = Math.abs(Math.sin(x * 12.9898 + z * 78.233) * 43758.5453) % 1;
+      if (hash > 0.91) {
+        tufts.push({ x: x + 0.5, z: z + 0.5 });
+      } else if (hash < 0.045) {
+        flowers.push({ x: x + 0.5, z: z + 0.5 });
+      }
+    }
+  }
+
+  const dummy = new THREE.Object3D();
+
+  const instA = new THREE.InstancedMesh(tileGeo, grassMatA, tilesA.length);
+  tilesA.forEach((p, i) => {
+    dummy.position.set(p.x, -0.01, p.z);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    instA.setMatrixAt(i, dummy.matrix);
+  });
+  instA.receiveShadow = true;
+  islandGroup.add(instA);
+
+  const instB = new THREE.InstancedMesh(tileGeo, grassMatB, tilesB.length);
+  tilesB.forEach((p, i) => {
+    dummy.position.set(p.x, 0.005, p.z);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    instB.setMatrixAt(i, dummy.matrix);
+  });
+  instB.receiveShadow = true;
+  islandGroup.add(instB);
+
+  if (tufts.length > 0) {
+    const tuftGeo = new THREE.BoxGeometry(0.16, 0.28, 0.16);
+    const instTuft = new THREE.InstancedMesh(tuftGeo, tuftMat, tufts.length);
+    tufts.forEach((p, i) => {
+      dummy.position.set(p.x, 0.265, p.z);
+      dummy.scale.set(1, 0.85 + (i % 3) * 0.2, 1);
+      dummy.updateMatrix();
+      instTuft.setMatrixAt(i, dummy.matrix);
+    });
+    islandGroup.add(instTuft);
+  }
+
+  if (flowers.length > 0) {
+    const fGeo = new THREE.BoxGeometry(0.18, 0.16, 0.18);
+    const instF = new THREE.InstancedMesh(fGeo, flowerMat, flowers.length);
+    flowers.forEach((p, i) => {
+      dummy.position.set(p.x, 0.215, p.z);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      instF.setMatrixAt(i, dummy.matrix);
+    });
+    islandGroup.add(instF);
+  }
+
+  addVoxelTree(-radius + 0.7, -radius + 0.7);
+  addVoxelTree(radius - 0.7, -radius + 0.7);
+}
+
+rebuildIsland(currentIslandRadius);
+
+/* =====================================================================
+   6. ボクセル犬キャラクター
+   ===================================================================== */
+const DOG_PALETTES = [
+  { fur: 0xb8783c, belly: 0xd0d8e4 },
+  { fur: 0x3b485e, belly: 0xcbd5e1 },
+  { fur: 0x9c523b, belly: 0xe6cbb8 },
+  { fur: 0xc49a45, belly: 0xe8e2d0 },
+  { fur: 0x2c3340, belly: 0x9fb0c7 },
+  { fur: 0x7a5c8a, belly: 0xd8cee3 },
+  { fur: 0x466b58, belly: 0xcce0d5 },
+  { fur: 0xb5654d, belly: 0xe8d5c8 }
+];
+
+function getDogPalette(index) {
+  if (index <= 0) return DOG_PALETTES[0];
+  const variantIdx = ((index - 1) % (DOG_PALETTES.length - 1)) + 1;
+  return DOG_PALETTES[variantIdx];
+}
+
+const dogFurMat = new THREE.MeshLambertMaterial({ color: 0xb8783c, flatShading: true });
+const dogWhiteMat = new THREE.MeshLambertMaterial({ color: 0xd0d8e4, flatShading: true });
+const dogDarkMat = new THREE.MeshLambertMaterial({ color: 0x161414, flatShading: true });
+const dogRedCollarMat = new THREE.MeshLambertMaterial({ color: 0xad2639, flatShading: true });
+const dogCyanCollarMat = new THREE.MeshBasicMaterial({ color: 0x359ab0 });
+const shovelHandleMat = new THREE.MeshLambertMaterial({ color: 0x664220, flatShading: true });
+const shovelBladeMat = new THREE.MeshLambertMaterial({ color: 0x708094, emissive: 0x121922, flatShading: true });
+const dashStreakGeo = new THREE.BoxGeometry(0.14, 0.06, 0.55);
+const dashRingGeo = new THREE.RingGeometry(0.45, 0.72, 20);
+
+const dogs = [];
+const clickableObjects = [];
+
+function buildVoxelDogMesh(index = 0) {
+  const root = new THREE.Group();
+  const palette = getDogPalette(index);
+  const furMat = index === 0 ? dogFurMat : new THREE.MeshLambertMaterial({ color: palette.fur, flatShading: true });
+  const bellyMat = index === 0 ? dogWhiteMat : new THREE.MeshLambertMaterial({ color: palette.belly, flatShading: true });
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.56, 1.05), furMat);
+  body.position.set(0, 0.62, 0);
+  body.castShadow = true;
+  root.add(body);
+
+  const belly = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.22, 0.86), bellyMat);
+  belly.position.set(0, 0.42, 0.04);
+  root.add(belly);
+
+  const collar = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.16, 0.24), dogRedCollarMat);
+  collar.position.set(0, 0.68, 0.48);
+  root.add(collar);
+
+  const scarfTail = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.36, 0.12), dogCyanCollarMat);
+  scarfTail.position.set(0.28, 0.52, 0.58);
+  scarfTail.rotation.z = -0.35;
+  scarfTail.visible = false;
+  root.add(scarfTail);
+
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.62, 0.62), furMat);
+  head.position.set(0, 1.02, 0.62);
+  head.castShadow = true;
+  root.add(head);
+
+  const shovel = new THREE.Group();
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.1, 0.1), shovelHandleMat);
+  handle.position.set(0.16, 0, 0);
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.24, 0.12), shovelHandleMat);
+  grip.position.set(-0.34, 0, 0);
+  const bladeNeck = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.12, 0.16), shovelBladeMat);
+  bladeNeck.position.set(0.66, 0, 0);
+  const blade = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.08, 0.34), shovelBladeMat);
+  blade.position.set(0.88, -0.02, 0.04);
+  blade.rotation.z = -0.15;
+  shovel.add(handle, grip, bladeNeck, blade);
+  shovel.position.set(0, 0.84, 1.05);
+  shovel.rotation.y = 0.22;
+  shovel.visible = false;
+  root.add(shovel);
+
+  const snout = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.26, 0.26), bellyMat);
+  snout.position.set(0, 0.88, 0.96);
+  root.add(snout);
+
+  const nose = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, 0.1), dogDarkMat);
+  nose.position.set(0, 0.94, 1.1);
+  root.add(nose);
+
+  const eyeGeo = new THREE.BoxGeometry(0.1, 0.1, 0.06);
+  const eyeL = new THREE.Mesh(eyeGeo, dogDarkMat);
+  eyeL.position.set(-0.2, 1.08, 0.94);
+  const eyeR = eyeL.clone();
+  eyeR.position.x = 0.2;
+  root.add(eyeL, eyeR);
+
+  const earGeo = new THREE.BoxGeometry(0.18, 0.24, 0.14);
+  const earL = new THREE.Mesh(earGeo, furMat);
+  earL.position.set(-0.24, 1.4, 0.56);
+  const earR = earL.clone();
+  earR.position.x = 0.24;
+  root.add(earL, earR);
+
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(0, 0.82, -0.52);
+  const tail = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.42, 0.18), furMat);
+  tail.position.set(0, 0.18, -0.06);
+  tail.rotation.x = -0.35;
+  tailPivot.add(tail);
+  root.add(tailPivot);
+
+  const legGeo = new THREE.BoxGeometry(0.2, 0.34, 0.2);
+  const legCoords = [
+    [-0.24, 0.17, 0.36],
+    [0.24, 0.17, 0.36],
+    [-0.24, 0.17, -0.36],
+    [0.24, 0.17, -0.36]
+  ];
+  const legs = legCoords.map(([lx, ly, lz]) => {
+    const l = new THREE.Mesh(legGeo, bellyMat);
+    l.position.set(lx, ly, lz);
+    l.castShadow = true;
+    root.add(l);
+    return l;
+  });
+
+  const hitbox = new THREE.Mesh(
+    new THREE.BoxGeometry(1.9, 2.4, 2.0),
+    new THREE.MeshBasicMaterial({ visible: false })
+  );
+  hitbox.position.set(0, 1.0, 0.2);
+  root.add(hitbox);
+
+  const bubbleMat = new THREE.SpriteMaterial({ map: HERE_TEXTURE, transparent: true, depthTest: false });
+  const bubble = new THREE.Sprite(bubbleMat);
+  bubble.scale.set(1.75, 1.0, 1);
+  bubble.position.set(0, 2.4, 0.2);
+  bubble.visible = false;
+  bubble.renderOrder = 10;
+  root.add(bubble);
+
+  const ringGeo = new THREE.RingGeometry(0.72, 0.94, 24);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: 0x22d3ee,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.72
+  });
+  const auraRing = new THREE.Mesh(ringGeo, ringMat);
+  auraRing.rotation.x = -Math.PI / 2;
+  auraRing.position.set(0, 0.06, 0);
+  auraRing.visible = false;
+  root.add(auraRing);
+
+  const dashRingMat = new THREE.MeshBasicMaterial({
+    color: 0x7dd3fc,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.0
+  });
+  const dashRing = new THREE.Mesh(dashRingGeo, dashRingMat);
+  dashRing.rotation.x = -Math.PI / 2;
+  dashRing.position.set(0, 0.08, -0.35);
+  dashRing.visible = false;
+  root.add(dashRing);
+
+  return { root, legs, tailPivot, bubble, hitbox, collar, scarfTail, shovel, auraRing, dashRing };
+}
+
+function computeDashDuration(islandRadius, remainingDist) {
+  const minRunSec = 1.0;
+  const islandBonusSec = Math.max(0, (islandRadius - 4) * 0.14);
+  const distCapSec = Math.max(minRunSec, remainingDist / 3.4);
+  const rawDuration = minRunSec + islandBonusSec + Math.random() * 0.45;
+  return Math.max(minRunSec, Math.min(distCapSec, rawDuration));
+}
+
+function spawnDashEffect(dog) {
+  const yaw = dog.root.rotation.y;
+  const backX = -Math.sin(yaw);
+  const backZ = -Math.cos(yaw);
+  const sideX = Math.cos(yaw);
+  const sideZ = -Math.sin(yaw);
+
+  for (let s = 0; s < 2; s++) {
+    const sideOffset = (s === 0 ? -1 : 1) * (0.28 + Math.random() * 0.25);
+    const streakMat = new THREE.MeshBasicMaterial({
+      color: s === 0 ? 0xbae6fd : 0xfef08a,
+      transparent: true,
+      opacity: 0.78
+    });
+    const streak = new THREE.Mesh(dashStreakGeo, streakMat);
+    streak.position.set(
+      dog.root.position.x + backX * 0.65 + sideX * sideOffset,
+      0.22 + Math.random() * 0.25,
+      dog.root.position.z + backZ * 0.65 + sideZ * sideOffset
+    );
+    streak.rotation.y = yaw;
+    scene.add(streak);
+    activeFX.push({
+      type: "dashStreak",
+      mesh: streak,
+      vx: backX * (2.6 + Math.random() * 1.4),
+      vy: 0.45 + Math.random() * 0.45,
+      vz: backZ * (2.6 + Math.random() * 1.4),
+      life: 0.28,
+      age: 0
+    });
+  }
+}
+
+function pickNextDogTarget(dog) {
+  const maxBound = Math.max(2.0, currentIslandRadius - 1.25);
+  const cx = dog.root.position.x;
+  const cz = dog.root.position.z;
+  const minStep = Math.min(maxBound * 1.45, Math.max(5.2, maxBound * 1.05));
+
+  let tx = cx;
+  let tz = cz;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const candX = (Math.random() * 2 - 1) * maxBound * 0.96;
+    const candZ = (Math.random() * 2 - 1) * maxBound * 0.96;
+    if (Math.hypot(candX - cx, candZ - cz) >= minStep) {
+      tx = candX;
+      tz = candZ;
+      break;
+    }
+    tx = candX;
+    tz = candZ;
+  }
+
+  dog.targetX = Math.max(-maxBound, Math.min(maxBound, tx));
+  dog.targetZ = Math.max(-maxBound, Math.min(maxBound, tz));
+  const plannedDist = Math.hypot(dog.targetX - cx, dog.targetZ - cz);
+
+  const baseSpeed = 1.65 + Math.random() * 0.55;
+  const desiredWalkDuration = (plannedDist / Math.max(0.9, baseSpeed)) * 2.0;
+  dog.baseSpeed = Math.max(0.65, plannedDist / Math.max(0.5, desiredWalkDuration));
+  dog.speed = dog.baseSpeed;
+
+  const roll = Math.random();
+  if (roll < 0.18) {
+    dog.walkStyle = "weave";
+    dog.curveDir = Math.random() < 0.5 ? -1 : 1;
+    dog.curveTurnRate = 0.85 + Math.random() * 0.75;
+    dog.detourX = null;
+    dog.detourZ = null;
+    dog.dashStraight = false;
+  } else if (roll < 0.48) {
+    dog.walkStyle = "curve";
+    dog.curveDir = Math.random() < 0.5 ? -1 : 1;
+    dog.curveTurnRate = 0.32 + Math.random() * 0.28;
+    dog.detourX = null;
+    dog.detourZ = null;
+    dog.dashStraight = false;
+  } else if (roll < 0.76) {
+    dog.walkStyle = "detour";
+    dog.curveDir = Math.random() < 0.5 ? -1 : 1;
+    dog.curveTurnRate = 0.18;
+    const midX = (cx + dog.targetX) * 0.5;
+    const midZ = (cz + dog.targetZ) * 0.5;
+    const dirX = dog.targetX - cx;
+    const dirZ = dog.targetZ - cz;
+    const len = Math.max(0.01, Math.hypot(dirX, dirZ));
+    const perpX = (-dirZ / len) * dog.curveDir;
+    const perpZ = (dirX / len) * dog.curveDir;
+    const detourOffset = Math.min(maxBound * 0.55, Math.max(1.6, len * 0.28));
+    dog.detourX = Math.max(-maxBound, Math.min(maxBound, midX + perpX * detourOffset));
+    dog.detourZ = Math.max(-maxBound, Math.min(maxBound, midZ + perpZ * detourOffset));
+    dog.dashStraight = false;
+  } else {
+    dog.walkStyle = "dashStraight";
+    dog.curveDir = 0;
+    dog.curveTurnRate = 0;
+    dog.detourX = null;
+    dog.detourZ = null;
+    dog.dashStraight = true;
+  }
+  dog.dashTimer = dog.dashStraight ? computeDashDuration(currentIslandRadius, plannedDist) : 0;
+  dog.dashCooldown = 1.4 + Math.random() * 2.2;
+  dog.dustTimer = 0;
+  dog.dashRing.visible = false;
+  dog.state = "walking";
+  dog.bubble.visible = false;
+}
+
+function syncAutoDogVisuals() {
+  dogs.forEach((d, i) => {
+    const isAuto = i < state.autoCount;
+    d.shovel.visible = isAuto;
+    d.scarfTail.visible = isAuto;
+    d.auraRing.visible = isAuto;
+    d.collar.material = isAuto ? dogCyanCollarMat : dogRedCollarMat;
+    if (isAuto) {
+      d.bubble.visible = false;
+    }
+  });
+}
+
+function spawnDog(index) {
+  const built = buildVoxelDogMesh(index);
+  const maxR = Math.max(1.8, currentIslandRadius - 1.5);
+  const startX = index === 0 ? 0 : (Math.random() - 0.5) * maxR * 1.4;
+  const startZ = index === 0 ? 0 : (Math.random() - 0.5) * maxR * 1.4;
+  built.root.position.set(startX, 0.1, startZ);
+  scene.add(built.root);
+
+  const dog = {
+    index,
+    ...built,
+    targetX: startX,
+    targetZ: startZ,
+    walkStyle: "curve",
+    detourX: null,
+    detourZ: null,
+    dashStraight: false,
+    baseSpeed: 1.1,
+    speed: 1.1,
+    weaveSeed: Math.random() * Math.PI * 2,
+    weaveAmp: 0.5,
+    dashTimer: 0,
+    dashCooldown: 1.5 + Math.random() * 2.0,
+    dustTimer: 0,
+    dodgeMotionTimer: 0,
+    dodgeMotionDir: 1,
+    dodgeMotionMode: "sidestep",
+    dodgeCooldown: 0.4,
+    quirkMotionTimer: 0,
+    quirkMotionType: "none",
+    quirkCooldown: 3.5 + Math.random() * 4.5,
+    state: "walking",
+    timer: 0,
+    autoDigTimer: 0,
+    walkPhase: Math.random() * Math.PI * 2,
+    digAnim: 0,
+    hopAnim: 0,
+    starJumpAnim: 0,
+    starJumpHeight: 2.8
+  };
+
+  built.hitbox.userData = { type: "dog", dog };
+  built.bubble.userData = { type: "dog", dog };
+  clickableObjects.push(built.hitbox, built.bubble);
+
+  dogs.push(dog);
+  pickNextDogTarget(dog);
+  syncAutoDogVisuals();
+}
+
+/* =====================================================================
+   7. コイン・ゴミ・パーティクル・ポップアップ演出
+   ===================================================================== */
+const activeFX = [];
+const coinGeo = new THREE.BoxGeometry(0.65, 0.65, 0.18);
+const coinMat = new THREE.MeshLambertMaterial({ color: 0xeab308, emissive: 0x5c340b, flatShading: true });
+const trashGeo = new THREE.BoxGeometry(0.55, 0.55, 0.55);
+const trashMat = new THREE.MeshLambertMaterial({ color: 0x475569, flatShading: true });
+const particleGeo = new THREE.BoxGeometry(0.18, 0.18, 0.18);
+
+function spawnDigItem(pos, isTrash) {
+  const mesh = new THREE.Mesh(isTrash ? trashGeo : coinGeo, isTrash ? trashMat : coinMat);
+  mesh.position.set(pos.x, pos.y + 0.9, pos.z);
+  scene.add(mesh);
+  activeFX.push({
+    type: "item",
+    mesh,
+    vx: (Math.random() - 0.5) * 1.4,
+    vy: isTrash ? 4.4 : 5.4,
+    vz: (Math.random() - 0.5) * 1.4,
+    life: 0.95,
+    age: 0,
+    spin: isTrash ? 5.5 : 10.5
+  });
+}
+
+function spawnVoxelParticles(pos, colorHex, count = 8) {
+  const mat = new THREE.MeshBasicMaterial({ color: colorHex });
+  for (let i = 0; i < count; i++) {
+    const m = new THREE.Mesh(particleGeo, mat);
+    m.position.set(pos.x, pos.y + 0.8, pos.z);
+    scene.add(m);
+    activeFX.push({
+      type: "particle",
+      mesh: m,
+      vx: (Math.random() - 0.5) * 4.5,
+      vy: 2.2 + Math.random() * 3.8,
+      vz: (Math.random() - 0.5) * 4.5,
+      life: 0.65 + Math.random() * 0.25,
+      age: 0
+    });
+  }
+}
+
+function spawnDigRingEffect(pos, isTrash, isAuto) {
+  const ringGeo = new THREE.RingGeometry(0.28, isTrash ? 0.58 : 0.66, 20);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: isTrash ? (isAuto ? 0xfb7185 : 0xf87171) : (isAuto ? 0x22d3ee : 0xfacc15),
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.85
+  });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.set(pos.x, 0.09, pos.z);
+  scene.add(ring);
+  activeFX.push({
+    type: "digRing",
+    mesh: ring,
+    life: 0.45,
+    age: 0
+  });
+}
+
+function spawnFloatingText(pos, text, color = "#fde68a", scale = 2.6) {
+  const tex = makeFloatingTextTexture(text, color);
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.position.set(pos.x, pos.y + 2.65, pos.z);
+  sprite.scale.set(scale, scale * 0.25, 1);
+  sprite.renderOrder = 20;
+  scene.add(sprite);
+  activeFX.push({
+    type: "text",
+    mesh: sprite,
+    vy: 2.1,
+    life: 0.95,
+    age: 0,
+    tex
+  });
+}
+
+function performDig(dog, isAuto) {
+  if (!dog || dog.state !== "ready") return;
+  dog.state = "cooldown";
+  dog.timer = isAuto ? 0.65 : 0.45;
+  dog.bubble.visible = false;
+  dog.digAnim = 0.42;
+  if (isAuto) dog.hopAnim = 0.38;
+
+  const isTrash = Math.random() < state.trashChance;
+
+  if (isTrash) {
+    const penalty = Math.round(state.coinValue * 3);
+    state.money = Math.max(0, state.money - penalty);
+    spawnDigItem(dog.root.position, true);
+    spawnVoxelParticles(dog.root.position, isAuto ? 0xfb7185 : 0xf87171, isAuto ? 9 : 8);
+    spawnDigRingEffect(dog.root.position, true, isAuto);
+    spawnFloatingText(dog.root.position, `ゴミ! -${penalty.toLocaleString()}`, isAuto ? "#fda4af" : "#fca5a5", 2.9);
+    sfx.trash(dog.root.position, isAuto);
+  } else {
+    const gain = state.coinValue;
+    state.money += gain;
+    spawnDigItem(dog.root.position, false);
+    spawnVoxelParticles(dog.root.position, isAuto ? 0x22d3ee : 0xfacc15, isAuto ? 10 : 9);
+    spawnDigRingEffect(dog.root.position, false, isAuto);
+    spawnFloatingText(dog.root.position, `+${gain.toLocaleString()}`, isAuto ? "#67e8f9" : "#fde68a", 2.8);
+    sfx.coin(dog.root.position, isAuto);
+  }
+
+  updateHUD();
+}
+
+/* =====================================================================
+   8. 流れ星イベント
+   ===================================================================== */
+let activeStar = null;
+let nextStarTimer = getShootingStarSpawnInterval(state.luckLevel);
+let starPuffTimer = 0;
+
+function spawnShootingStar() {
+  if (activeStar) return;
+  const group = new THREE.Group();
+
+  const core = new THREE.Mesh(
+    new THREE.BoxGeometry(1.55, 1.55, 1.55),
+    new THREE.MeshBasicMaterial({ color: 0xfef08a })
+  );
+  core.rotation.set(0.5, 0.5, 0.25);
+  group.add(core);
+
+  const inner = new THREE.Mesh(
+    new THREE.BoxGeometry(2.05, 2.05, 2.05),
+    new THREE.MeshBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.35 })
+  );
+  inner.rotation.set(0.25, 0.7, 0.1);
+  group.add(inner);
+
+  const trailColors = [0xfef08a, 0xfacc15, 0x38bdf8, 0xf59e0b, 0x67e8f9, 0xe0f2fe];
+  for (let i = 1; i <= 6; i++) {
+    const seg = new THREE.Mesh(
+      new THREE.BoxGeometry(1.15 - i * 0.14, 0.65 - i * 0.08, 0.65 - i * 0.07),
+      new THREE.MeshBasicMaterial({
+        color: trailColors[i - 1],
+        transparent: true,
+        opacity: Math.max(0.22, 0.9 - i * 0.11)
+      })
+    );
+    seg.position.set(i * 0.95, i * 0.22, 0);
+    group.add(seg);
+  }
+
+  const hit = new THREE.Mesh(
+    new THREE.BoxGeometry(5.2, 5.2, 5.2),
+    new THREE.MeshBasicMaterial({ visible: false })
+  );
+  hit.userData = { type: "star" };
+  group.add(hit);
+
+  const span = Math.max(10.5, currentIslandRadius * 1.45);
+  const startX = span;
+  const endX = -span;
+  const y = 3.2 + Math.random() * 1.4;
+  const z = Math.min(currentIslandRadius * 0.35, 1.5);
+
+  group.position.set(startX, y, z);
+  scene.add(group);
+
+  activeStar = { group, hit, startX, endX, y, z, elapsed: 0, duration: 5.2 };
+  clickableObjects.push(hit);
+}
+
+function collectShootingStar() {
+  if (!activeStar) return;
+  const pos = activeStar.group.position.clone();
+  const reward = Math.round(state.coinValue * (14 + state.luckLevel * 12) * (1 + Math.random() * 0.4));
+  state.money += reward;
+
+  sfx.star();
+  spawnVoxelParticles(pos, 0xfef08a, 18);
+  spawnVoxelParticles(pos, 0x38bdf8, 12);
+  spawnFloatingText(pos, `★ +${reward.toLocaleString()}!`, "#fde68a", 3.8);
+
+  const idx = clickableObjects.indexOf(activeStar.hit);
+  if (idx !== -1) clickableObjects.splice(idx, 1);
+  scene.remove(activeStar.group);
+  activeStar = null;
+  nextStarTimer = getShootingStarSpawnInterval(state.luckLevel);
+  updateHUD();
+}
+
+/* =====================================================================
+   9. カメラ制御・手動ズーム・プレビューモード
+   ===================================================================== */
+const topHud = document.getElementById("top-hud");
+const bottomDock = document.getElementById("bottom-dock");
+const previewHint = document.getElementById("preview-hint");
+
+const MIN_ZOOM_DISTANCE = 3.2;
+const MAX_ZOOM_DISTANCE = 46.0;
+
+function clampFinite(val, fallback) {
+  return typeof val === "number" && Number.isFinite(val) ? val : fallback;
+}
+
+function clampZoomDistance(dist) {
+  const safe = clampFinite(dist, 12.0);
+  return Math.max(MIN_ZOOM_DISTANCE, Math.min(MAX_ZOOM_DISTANCE, safe));
+}
+
+const camState = {
+  panX: 0,
+  panZ: 0,
+  isPreview: false,
+  previewIndex: 0,
+  previewTimer: 0,
+  orbitAngle: 0,
+  manualZoomDistance: null,
+  introActive: true,
+  introElapsed: 0,
+  introDuration: 2.0,
+  currentLook: new THREE.Vector3(0, 0.9, 0),
+  currentPos: new THREE.Vector3(0, 2.1, 3.6)
+};
+
+function getWholeIslandDistance() {
+  const w = Math.max(1, window.innerWidth);
+  const h = Math.max(1, window.innerHeight);
+  const aspect = Math.max(0.5, w / h);
+  const fovRad = THREE.MathUtils.degToRad(clampFinite(camera.fov, 45));
+  const halfSpan = Math.max(2.8, currentIslandRadius * 1.18);
+  const tanHalf = Math.max(0.1, Math.tan(fovRad * 0.5));
+  const distV = halfSpan / tanHalf;
+  const distH = halfSpan / (tanHalf * aspect);
+  const baseDist = Math.max(distV, distH) * 1.18;
+  const dogScaleBonus = Math.min(18, Math.max(0, state.dogCount - 1) * 1.15);
+  return clampZoomDistance(Math.max(9.6, baseDist + dogScaleBonus));
+}
+
+function getAutoZoomDistance() {
+  const wholeDist = getWholeIslandDistance();
+  if (!camState.introActive) {
+    return wholeDist;
+  }
+  const rawT = Math.min(1, Math.max(0, camState.introElapsed / camState.introDuration));
+  const easedT = 1 - Math.pow(1 - rawT, 3);
+  const closeUpDist = 3.5;
+  if (rawT >= 1) {
+    camState.introActive = false;
+  }
+  return clampZoomDistance(THREE.MathUtils.lerp(closeUpDist, wholeDist, easedT));
+}
+
+function getActiveZoomDistance() {
+  if (camState.manualZoomDistance !== null) {
+    return clampZoomDistance(camState.manualZoomDistance);
+  }
+  return getAutoZoomDistance();
+}
+
+function applyManualZoomDelta(factorOrDelta, isMultiplicative = true) {
+  ensureAudioContext();
+  startBGM();
+  camState.introActive = false;
+  if (camState.isPreview) {
+    exitPreviewMode();
+  }
+  const currentDist = getActiveZoomDistance();
+  const nextDist = isMultiplicative ? currentDist * factorOrDelta : currentDist + factorOrDelta;
+  camState.manualZoomDistance = clampZoomDistance(nextDist);
+}
+
+function setPreviewUI(active) {
+  if (active) {
+    topHud.classList.add("ui-top-hidden");
+    bottomDock.classList.add("ui-bottom-hidden");
+    previewHint.style.opacity = "1";
+  } else {
+    topHud.classList.remove("ui-top-hidden");
+    bottomDock.classList.remove("ui-bottom-hidden");
+    previewHint.style.opacity = "0";
+  }
+}
+
+function enterPreviewMode() {
+  camState.introActive = false;
+  camState.isPreview = true;
+  camState.previewIndex = 0;
+  camState.previewTimer = 0;
+  setPreviewUI(true);
+}
+
+function exitPreviewMode() {
+  if (!camState.isPreview) return;
+  camState.isPreview = false;
+  setPreviewUI(false);
+}
+
+document.getElementById("preview-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  ensureAudioContext();
+  startBGM();
+  enterPreviewMode();
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "+" || e.key === "=") {
+    applyManualZoomDelta(0.86, true);
+  } else if (e.key === "-" || e.key === "_") {
+    applyManualZoomDelta(1.16, true);
+  } else if (e.key === "0") {
+    camState.introActive = false;
+    camState.manualZoomDistance = null;
+    exitPreviewMode();
+  } else if (camState.isPreview) {
+    exitPreviewMode();
+  }
+});
+
+renderer.domElement.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const zoomFactor = Math.exp(clampFinite(e.deltaY, 0) * 0.0014);
+  applyManualZoomDelta(zoomFactor, true);
+}, { passive: false });
+
+document.getElementById("zoom-in-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  applyManualZoomDelta(0.84, true);
+});
+
+document.getElementById("zoom-out-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  applyManualZoomDelta(1.18, true);
+});
+
+document.getElementById("zoom-reset-btn").addEventListener("click", (e) => {
+  e.stopPropagation();
+  ensureAudioContext();
+  startBGM();
+  camState.introActive = false;
+  camState.manualZoomDistance = null;
+  exitPreviewMode();
+});
+
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+const activePointers = new Map();
+let isDragging = false;
+let dragMoved = false;
+let pinchStartDist = 0;
+let pinchStartZoom = 0;
+let pinchActive = false;
+let downX = 0;
+let downY = 0;
+let lastX = 0;
+let lastY = 0;
+
+function getPinchDistance() {
+  const pts = Array.from(activePointers.values());
+  if (pts.length < 2) return 0;
+  return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+}
+
+function handleCanvasTap(clientX, clientY) {
+  ensureAudioContext();
+  startBGM();
+
+  if (camState.isPreview) {
+    exitPreviewMode();
+    return;
+  }
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+  raycaster.setFromCamera(pointer, camera);
+  const hits = raycaster.intersectObjects(clickableObjects, false);
+
+  if (hits.length > 0) {
+    const data = hits[0].object.userData;
+    if (!data) return;
+    if (data.type === "star") {
+      collectShootingStar();
+      return;
+    }
+    if (data.type === "dog" && data.dog && data.dog.state === "ready") {
+      performDig(data.dog, false);
+    }
+  }
+}
+
+renderer.domElement.addEventListener("pointerdown", (e) => {
+  ensureAudioContext();
+  startBGM();
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+  if (activePointers.size >= 2) {
+    pinchActive = true;
+    isDragging = false;
+    dragMoved = true;
+    camState.introActive = false;
+    pinchStartDist = Math.max(10, getPinchDistance());
+    pinchStartZoom = getActiveZoomDistance();
+    if (camState.isPreview) exitPreviewMode();
+    return;
+  }
+
+  pinchActive = false;
+  isDragging = true;
+  dragMoved = false;
+  downX = lastX = e.clientX;
+  downY = lastY = e.clientY;
+});
+
+window.addEventListener("pointermove", (e) => {
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  }
+
+  if (pinchActive && activePointers.size >= 2) {
+    const currentDist = Math.max(10, getPinchDistance());
+    const scale = pinchStartDist / currentDist;
+    camState.manualZoomDistance = clampZoomDistance(pinchStartZoom * scale);
+    if (camState.isPreview) exitPreviewMode();
+    return;
+  }
+
+  if (!isDragging) return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  if (Math.hypot(e.clientX - downX, e.clientY - downY) > 7) {
+    dragMoved = true;
+    camState.introActive = false;
+    if (camState.isPreview) {
+      exitPreviewMode();
+    } else {
+      const zoomFactor = getActiveZoomDistance() / 10;
+      const panScale = 0.018 * Math.max(0.55, zoomFactor);
+      camState.panX -= dx * panScale;
+      camState.panZ -= dy * panScale;
+      const maxPan = Math.max(0, currentIslandRadius - 2.2);
+      camState.panX = Math.max(-maxPan, Math.min(maxPan, camState.panX));
+      camState.panZ = Math.max(-maxPan, Math.min(maxPan, camState.panZ));
+    }
+  }
+  lastX = e.clientX;
+  lastY = e.clientY;
+});
+
+function handlePointerRelease(e) {
+  const wasPinching = pinchActive;
+  activePointers.delete(e.pointerId);
+
+  if (activePointers.size < 2) {
+    pinchActive = false;
+  }
+
+  if (!isDragging) return;
+  isDragging = false;
+  if (!dragMoved && !wasPinching) {
+    handleCanvasTap(e.clientX, e.clientY);
+  }
+}
+
+window.addEventListener("pointerup", handlePointerRelease);
+window.addEventListener("pointercancel", handlePointerRelease);
+
+/* =====================================================================
+   10. HUD・アップグレード・開閉ショップ
+   ===================================================================== */
+function updateHUD() {
+  if (state.money > state.best) {
+    state.best = state.money;
+    saveBestScore(state.best);
+  }
+
+  document.getElementById("val-best").textContent = Math.floor(state.best).toLocaleString();
+  document.getElementById("val-coin").textContent = Math.floor(state.coinValue).toLocaleString();
+  document.getElementById("val-money").textContent = Math.floor(state.money).toLocaleString();
+  document.getElementById("val-dogs").textContent = state.dogCount;
+  document.getElementById("val-auto").textContent = state.autoCount;
+
+  const trashPct = Math.round(state.trashChance * 100);
+  document.getElementById("price-coin").textContent = state.prices.coin.toLocaleString();
+  document.getElementById("price-dog").textContent = state.prices.dog.toLocaleString();
+  document.getElementById("price-auto").textContent = state.prices.auto.toLocaleString();
+  document.getElementById("price-acc").textContent = state.prices.acc.toLocaleString();
+  document.getElementById("price-luck").textContent = state.prices.luck.toLocaleString();
+
+  document.getElementById("sub-dog").textContent = `${state.dogCount}匹`;
+  document.getElementById("sub-auto").textContent = `${state.autoCount}匹`;
+  document.getElementById("sub-acc").textContent = `ゴミ${trashPct}%`;
+  document.getElementById("sub-luck").textContent = `★Lv.${state.luckLevel}`;
+
+  const allDogsAuto = state.dogCount > 0 && state.autoCount >= state.dogCount;
+  const toggleAfford = (id, canAfford) => {
+    const el = document.getElementById(id);
+    el.classList.toggle("cannot-afford", !canAfford);
+    el.classList.toggle("affordable", canAfford);
+  };
+  toggleAfford("btn-coin", state.money >= state.prices.coin);
+  toggleAfford("btn-dog", state.money >= state.prices.dog);
+  toggleAfford("btn-auto", !allDogsAuto && state.money >= state.prices.auto);
+  toggleAfford("btn-acc", state.money >= state.prices.acc && state.trashChance > 0.02);
+  toggleAfford("btn-luck", state.money >= state.prices.luck);
+}
+
+document.getElementById("btn-coin").addEventListener("click", () => {
+  ensureAudioContext();
+  startBGM();
+  exitPreviewMode();
+  if (state.money < state.prices.coin) return sfx.error();
+  state.money -= state.prices.coin;
+  state.coinValue += 10;
+  state.prices.coin = Math.round(state.prices.coin * 1.45);
+  sfx.buy();
+  updateHUD();
+});
+
+document.getElementById("btn-dog").addEventListener("click", () => {
+  ensureAudioContext();
+  startBGM();
+  exitPreviewMode();
+  if (state.money < state.prices.dog) return sfx.error();
+  state.money -= state.prices.dog;
+  state.dogCount += 1;
+  state.prices.dog = Math.round(state.prices.dog * 1.55);
+
+  const newRadius = getTargetIslandRadius(state.dogCount);
+  if (newRadius > currentIslandRadius) rebuildIsland(newRadius);
+
+  spawnDog(dogs.length);
+  sfx.buy();
+  updateHUD();
+});
+
+document.getElementById("btn-auto").addEventListener("click", () => {
+  ensureAudioContext();
+  startBGM();
+  exitPreviewMode();
+  if (state.dogCount > 0 && state.autoCount >= state.dogCount) {
+    return sfx.error();
+  }
+  if (state.money < state.prices.auto) return sfx.error();
+  state.money -= state.prices.auto;
+  state.autoCount = Math.min(state.dogCount, state.autoCount + 1);
+  state.prices.auto = Math.round(state.prices.auto * 1.7);
+  syncAutoDogVisuals();
+  sfx.buy();
+  updateHUD();
+});
+
+document.getElementById("btn-acc").addEventListener("click", () => {
+  ensureAudioContext();
+  startBGM();
+  exitPreviewMode();
+  if (state.money < state.prices.acc || state.trashChance <= 0.02) return sfx.error();
+  state.money -= state.prices.acc;
+  state.trashChance = Math.max(0.02, +(state.trashChance - 0.03).toFixed(2));
+  state.prices.acc = Math.round(state.prices.acc * 1.55);
+  sfx.buy();
+  updateHUD();
+});
+
+document.getElementById("btn-luck").addEventListener("click", () => {
+  ensureAudioContext();
+  startBGM();
+  exitPreviewMode();
+  if (state.money < state.prices.luck) return sfx.error();
+  state.money -= state.prices.luck;
+  state.luckLevel += 1;
+  state.prices.luck = Math.round(state.prices.luck * 1.5);
+  if (!activeStar) {
+    nextStarTimer = Math.min(nextStarTimer, getShootingStarSpawnInterval(state.luckLevel));
+  }
+  sfx.buy();
+  updateHUD();
+});
+
+document.getElementById("mute-btn").addEventListener("click", () => {
+  ensureAudioContext();
+  startBGM();
+  exitPreviewMode();
+  isMuted = !isMuted;
+  document.getElementById("mute-icon").textContent = isMuted ? "🔇" : "🔊";
+  document.getElementById("mute-label").textContent = isMuted ? "OFF" : "ON";
+});
+
+const shopToggleBtn = document.getElementById("shop-toggle-btn");
+const shopPanel = document.getElementById("shop-panel");
+const shopToggleLabel = document.getElementById("shop-toggle-label");
+let shopOpen = false;
+
+shopToggleBtn.addEventListener("click", () => {
+  ensureAudioContext();
+  startBGM();
+  exitPreviewMode();
+  shopOpen = !shopOpen;
+  shopPanel.classList.toggle("open", shopOpen);
+  shopPanel.classList.toggle("collapsed", !shopOpen);
+  shopToggleLabel.textContent = shopOpen ? "閉じる" : "ショップを開く";
+});
+
+window.addEventListener("resize", () => {
+  const w = Math.max(1, window.innerWidth);
+  const h = Math.max(1, window.innerHeight);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+});
+
+/* =====================================================================
+   11. メインアニメーションループ＆安全な起動処理
+   ===================================================================== */
+let lastTime = performance.now();
+let loopRunning = false;
+let gameStarted = false;
+
+const titleOverlay = document.getElementById("title-overlay");
+const tutorialOverlay = document.getElementById("tutorial-overlay");
+const titleStartBtn = document.getElementById("title-start-btn");
+const tutorialDoneBtn = document.getElementById("tutorial-done-btn");
+const helpOverlay = document.getElementById("help-overlay");
+const helpBtn = document.getElementById("help-btn");
+const helpCloseBtn = document.getElementById("help-close-btn");
+const helpCloseX = document.getElementById("help-close-x");
+
+function openHelpOverlay() {
+  exitPreviewMode();
+  if (helpOverlay) helpOverlay.classList.add("active");
+}
+
+function closeHelpOverlay() {
+  if (helpOverlay) helpOverlay.classList.remove("active");
+}
+
+if (helpBtn) {
+  helpBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    ensureAudioContext();
+    startBGM();
+    sfx.buy();
+    openHelpOverlay();
+  });
+}
+
+if (helpCloseBtn) {
+  helpCloseBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeHelpOverlay();
+  });
+}
+
+if (helpCloseX) {
+  helpCloseX.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeHelpOverlay();
+  });
+}
+
+if (helpOverlay) {
+  helpOverlay.addEventListener("click", (e) => {
+    if (e.target === helpOverlay) closeHelpOverlay();
+  });
+}
+
+function beginActualGameplay() {
+  if (tutorialOverlay) tutorialOverlay.classList.remove("active");
+  if (titleOverlay) titleOverlay.classList.remove("active");
+  gameStarted = true;
+  lastTime = performance.now();
+  ensureAudioContext();
+  startBGM();
+}
+
+if (titleStartBtn) {
+  titleStartBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    ensureAudioContext();
+    startBGM();
+    sfx.buy();
+    if (titleOverlay) titleOverlay.classList.remove("active");
+    if (tutorialOverlay) tutorialOverlay.classList.add("active");
+  });
+}
+
+if (tutorialDoneBtn) {
+  tutorialDoneBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    sfx.buy();
+    beginActualGameplay();
+  });
+}
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  try {
+    const safeNow = typeof now === "number" && Number.isFinite(now) ? now : performance.now();
+    if (!gameStarted) {
+      lastTime = safeNow;
+      renderer.render(scene, camera);
+      return;
+    }
+    const dt = Math.min(0.05, Math.max(0.001, (safeNow - lastTime) / 1000));
+    lastTime = safeNow;
+
+    starMat.opacity = 0.48 + Math.sin(safeNow * 0.0018) * 0.12;
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      c.mesh.position.x += c.speed * dt;
+      if (c.mesh.position.x > 34) c.mesh.position.x = -34;
+    }
+
+    for (let idx = 0; idx < dogs.length; idx++) {
+      const dog = dogs[idx];
+      const isAuto = idx < state.autoCount;
+      dog.tailPivot.rotation.z = Math.sin(safeNow * 0.012 + idx) * 0.45;
+
+      if (dog.auraRing.visible) {
+        const pulse = 1 + Math.sin(safeNow * 0.005 + idx) * 0.09;
+        dog.auraRing.scale.set(pulse, pulse, 1);
+        dog.shovel.rotation.z = Math.sin(safeNow * 0.007 + idx) * 0.08;
+      }
+
+      if (dog.digAnim > 0) {
+        dog.digAnim = Math.max(0, dog.digAnim - dt);
+        dog.root.rotation.x = Math.sin(dog.digAnim * 35) * 0.25;
+        dog.root.rotation.z = 0;
+        dog.dashRing.visible = false;
+      } else if (dog.dodgeMotionTimer > 0) {
+        dog.dodgeMotionTimer = Math.max(0, dog.dodgeMotionTimer - dt);
+        const totalDodgeDur = dog.dodgeMotionMode === "leap" ? 0.52 : 0.42;
+        const dodgeWave = Math.sin((1 - dog.dodgeMotionTimer / totalDodgeDur) * Math.PI);
+        if (dog.dodgeMotionMode === "leap") {
+          dog.root.rotation.x = -0.22 * dodgeWave;
+          dog.root.rotation.z = -dog.dodgeMotionDir * 0.08 * dodgeWave;
+          dog.tailPivot.rotation.z = Math.sin(safeNow * 0.028 + idx) * 0.75;
+        } else {
+          dog.root.rotation.x = 0.08 * dodgeWave;
+          dog.root.rotation.z = -dog.dodgeMotionDir * 0.14 * dodgeWave;
+        }
+      } else if (dog.quirkMotionTimer > 0) {
+        dog.quirkMotionTimer = Math.max(0, dog.quirkMotionTimer - dt);
+        const qWave = Math.sin((1 - dog.quirkMotionTimer / 0.65) * Math.PI);
+        if (dog.quirkMotionType === "headTilt") {
+          dog.root.rotation.z = Math.sin(qWave * Math.PI) * 0.28 * (idx % 2 === 0 ? 1 : -1);
+          dog.root.rotation.x = -0.06 * qWave;
+          dog.tailPivot.rotation.z = Math.sin(safeNow * 0.03 + idx) * 0.85;
+        } else {
+          dog.root.rotation.x = -0.08 * qWave;
+          dog.root.rotation.z = Math.sin(safeNow * 0.024 + idx) * 0.1;
+          dog.tailPivot.rotation.z = Math.sin(safeNow * 0.032 + idx) * 0.9;
+        }
+      } else if (dog.state === "walking" && dog.dashTimer > 0) {
+        const runCycle = safeNow * 0.028 + idx;
+        dog.root.rotation.x = 0.14 + Math.sin(runCycle * 2) * 0.06;
+        dog.root.rotation.z = 0;
+        dog.tailPivot.rotation.z = Math.sin(safeNow * 0.026 + idx) * 0.72;
+      } else {
+        dog.root.rotation.x = 0;
+        dog.root.rotation.z = 0;
+      }
+
+      if (dog.starJumpAnim > 0) {
+        dog.starJumpAnim = Math.max(0, dog.starJumpAnim - dt);
+        const jt = 1 - dog.starJumpAnim / 0.72;
+        dog.root.position.y = 0.1 + Math.sin(jt * Math.PI) * dog.starJumpHeight;
+        dog.dashRing.visible = false;
+      } else if (dog.hopAnim > 0) {
+        dog.hopAnim = Math.max(0, dog.hopAnim - dt);
+        const ht = 1 - dog.hopAnim / 0.38;
+        dog.root.position.y = 0.1 + Math.sin(ht * Math.PI) * 0.65;
+        dog.dashRing.visible = false;
+      } else if (dog.dodgeMotionTimer > 0) {
+        const totalDodgeDur = dog.dodgeMotionMode === "leap" ? 0.52 : 0.42;
+        const leapProgress = 1 - dog.dodgeMotionTimer / totalDodgeDur;
+        const dodgeHop = dog.dodgeMotionMode === "leap"
+          ? Math.sin(leapProgress * Math.PI) * 0.92
+          : Math.abs(Math.sin(safeNow * 0.026 + idx)) * 0.16;
+        dog.root.position.y = 0.1 + dodgeHop;
+      } else if (dog.quirkMotionTimer > 0 && dog.quirkMotionType === "happyHop") {
+        const hopWave = Math.abs(Math.sin((1 - dog.quirkMotionTimer / 0.65) * Math.PI * 2));
+        dog.root.position.y = 0.1 + hopWave * 0.36;
+      } else if (dog.state === "walking" && dog.dashTimer > 0) {
+        const runBounce = Math.abs(Math.sin(safeNow * 0.022 + idx)) * 0.26;
+        dog.root.position.y = 0.1 + runBounce;
+      } else {
+        dog.root.position.y = 0.1;
+      }
+
+      if (dog.dodgeCooldown > 0) dog.dodgeCooldown = Math.max(0, dog.dodgeCooldown - dt);
+      if (dog.quirkCooldown > 0) dog.quirkCooldown = Math.max(0, dog.quirkCooldown - dt);
+
+      if (dog.state === "walking") {
+        if (dog.dashTimer <= 0 && dog.dodgeMotionTimer <= 0 && dog.quirkMotionTimer <= 0 && dog.quirkCooldown <= 0) {
+          dog.quirkCooldown = 4.2 + Math.random() * 5.0;
+          if (Math.random() < 0.45) {
+            dog.quirkMotionType = Math.random() < 0.55 ? "headTilt" : "happyHop";
+            dog.quirkMotionTimer = 0.65;
+          }
+        }
+
+        let aimX = dog.targetX;
+        let aimZ = dog.targetZ;
+        if (dog.walkStyle === "detour" && dog.detourX !== null && dog.detourZ !== null) {
+          const detourDist = Math.hypot(dog.detourX - dog.root.position.x, dog.detourZ - dog.root.position.z);
+          if (detourDist < 0.55) {
+            dog.detourX = null;
+            dog.detourZ = null;
+          } else {
+            aimX = dog.detourX;
+            aimZ = dog.detourZ;
+          }
+        }
+
+        const dx = aimX - dog.root.position.x;
+        const dz = aimZ - dog.root.position.z;
+        const finalDx = dog.targetX - dog.root.position.x;
+        const finalDz = dog.targetZ - dog.root.position.z;
+        const dist = Math.hypot(finalDx, finalDz);
+
+        if (dist < 0.22) {
+          dog.dashTimer = 0;
+          dog.dodgeMotionTimer = 0;
+          dog.dashRing.visible = false;
+          dog.root.rotation.x = 0;
+          dog.root.rotation.z = 0;
+          dog.root.position.y = 0.1;
+          dog.state = "ready";
+          dog.bubble.visible = !isAuto;
+          dog.legs.forEach((l) => (l.rotation.x = 0));
+          if (isAuto) {
+            dog.autoDigTimer = 0.45 + Math.random() * 0.4;
+          }
+        } else {
+          const bound = Math.max(1.8, currentIslandRadius - 1.1);
+          const nearEdgeDist = Math.min(
+            bound - Math.abs(dog.root.position.x),
+            bound - Math.abs(dog.root.position.z)
+          );
+
+          if (dog.dashTimer > 0) {
+            dog.dashTimer = Math.max(0, dog.dashTimer - dt);
+            dog.speed = dog.baseSpeed * 2.35;
+            dog.dashRing.visible = true;
+            const ringPulse = 0.92 + Math.sin(safeNow * 0.024) * 0.18;
+            dog.dashRing.scale.set(ringPulse, ringPulse * 1.25, 1);
+            dog.dashRing.material.opacity = 0.58;
+
+            dog.dustTimer -= dt;
+            if (dog.dustTimer <= 0) {
+              dog.dustTimer = 0.075;
+              spawnDashEffect(dog);
+            }
+
+            if (nearEdgeDist < 1.15) {
+              const centerYaw = Math.atan2(-dog.root.position.x, -dog.root.position.z);
+              let yawDiff = centerYaw - dog.root.rotation.y;
+              while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+              while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+              dog.root.rotation.y += yawDiff * Math.min(1, dt * 7.5);
+            }
+          } else {
+            dog.speed = dog.baseSpeed;
+            dog.dashRing.visible = false;
+            dog.dashCooldown -= dt;
+            if (dog.dashCooldown <= 0 && dist > 2.4 && nearEdgeDist > 1.4) {
+              if (Math.random() < (dog.dashStraight ? 0.65 : 0.35)) {
+                dog.dashTimer = computeDashDuration(currentIslandRadius, dist);
+                dog.detourX = null;
+                dog.detourZ = null;
+              }
+              dog.dashCooldown = 1.8 + Math.random() * 2.4;
+            }
+          }
+
+          const desiredYaw = Math.atan2(dx, dz);
+          let curveBias = 0;
+          if (dog.dashTimer <= 0) {
+            if (dog.walkStyle === "weave") {
+              curveBias = Math.sin(safeNow * 0.0022 + dog.weaveSeed) * dog.curveDir * dog.curveTurnRate;
+            } else if (dog.walkStyle === "curve") {
+              const progress = Math.min(1, Math.max(0, 1 - dist / Math.max(1, currentIslandRadius * 1.5)));
+              curveBias = Math.sin(progress * Math.PI) * dog.curveDir * dog.curveTurnRate;
+            } else if (dog.walkStyle === "detour") {
+              curveBias = Math.sin(safeNow * 0.0014 + dog.weaveSeed) * dog.curveDir * 0.14;
+            }
+          }
+          const targetYaw = desiredYaw + curveBias;
+
+          let currentYaw = dog.root.rotation.y;
+          let yawDiff = targetYaw - currentYaw;
+          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+          const turnLerp = dog.dashTimer > 0 ? 5.5 : (dog.dashStraight ? 9.5 : 6.2);
+          currentYaw += yawDiff * Math.min(1, dt * turnLerp);
+          dog.root.rotation.y = currentYaw;
+
+          let stepX = Math.sin(currentYaw) * dog.speed * dt;
+          let stepZ = Math.cos(currentYaw) * dog.speed * dt;
+
+          const minDogSpacing = 1.45;
+          const detectRange = 2.05;
+          let avoidX = 0;
+          let avoidZ = 0;
+          let closestDist = Infinity;
+          let closestOther = null;
+
+          for (let j = 0; j < dogs.length; j++) {
+            if (j === idx) continue;
+            const other = dogs[j];
+            const ox = dog.root.position.x - other.root.position.x;
+            const oz = dog.root.position.z - other.root.position.z;
+            const dDist = Math.hypot(ox, oz);
+            if (dDist < closestDist) {
+              closestDist = dDist;
+              closestOther = other;
+            }
+            if (dDist > 0.0001 && dDist < detectRange) {
+              const weight = (detectRange - dDist) / detectRange;
+              const nx = ox / dDist;
+              const nz = oz / dDist;
+              avoidX += nx * weight * 2.4;
+              avoidZ += nz * weight * 2.4;
+            }
+          }
+
+          if (closestOther && closestDist < detectRange && dog.dodgeCooldown <= 0 && dog.dodgeMotionTimer <= 0) {
+            dog.dodgeCooldown = 1.2 + Math.random() * 1.1;
+            if (Math.random() < 0.6) {
+              const cross = Math.sin(currentYaw) * (closestOther.root.position.z - dog.root.position.z) -
+                            Math.cos(currentYaw) * (closestOther.root.position.x - dog.root.position.x);
+              dog.dodgeMotionDir = cross >= 0 ? -1 : 1;
+              dog.dodgeMotionMode = Math.random() < 0.5 ? "leap" : "sidestep";
+              dog.dodgeMotionTimer = dog.dodgeMotionMode === "leap" ? 0.52 : 0.42;
+            }
+          }
+
+          if (avoidX !== 0 || avoidZ !== 0) {
+            const sidestepScale = dog.dodgeMotionTimer > 0 ? 1.55 : 0.95;
+            stepX += avoidX * sidestepScale * dt;
+            stepZ += avoidZ * sidestepScale * dt;
+          }
+
+          const nextX = Math.max(-bound, Math.min(bound, dog.root.position.x + stepX));
+          const nextZ = Math.max(-bound, Math.min(bound, dog.root.position.z + stepZ));
+
+          let sepX = nextX;
+          let sepZ = nextZ;
+          for (let j = 0; j < dogs.length; j++) {
+            if (j === idx) continue;
+            const other = dogs[j];
+            const dxSep = sepX - other.root.position.x;
+            const dzSep = sepZ - other.root.position.z;
+            const dSep = Math.hypot(dxSep, dzSep);
+            if (dSep < minDogSpacing) {
+              const pushDist = (minDogSpacing - dSep) * 0.65;
+              const inv = dSep > 0.0001 ? 1 / dSep : 1;
+              const dirX = dSep > 0.0001 ? dxSep * inv : Math.cos(idx * 1.7);
+              const dirZ = dSep > 0.0001 ? dzSep * inv : Math.sin(idx * 1.7);
+              sepX = Math.max(-bound, Math.min(bound, sepX + dirX * pushDist));
+              sepZ = Math.max(-bound, Math.min(bound, sepZ + dirZ * pushDist));
+            }
+          }
+
+          dog.root.position.x = sepX;
+          dog.root.position.z = sepZ;
+
+          const strideAmp = dog.dashTimer > 0 ? 0.82 : 0.44;
+          const legCadence = dog.dashTimer > 0 ? Math.max(11.5, dog.speed * 11.5) : Math.max(4.8, dog.speed * 7.2);
+          dog.walkPhase += dt * legCadence;
+          dog.legs[0].rotation.x = Math.sin(dog.walkPhase) * strideAmp;
+          dog.legs[3].rotation.x = Math.sin(dog.walkPhase + 0.35) * strideAmp;
+          dog.legs[1].rotation.x = -Math.sin(dog.walkPhase) * strideAmp;
+          dog.legs[2].rotation.x = -Math.sin(dog.walkPhase + 0.35) * strideAmp;
+        }
+      } else if (dog.state === "ready") {
+        dog.dashTimer = 0;
+        dog.dashRing.visible = false;
+        if (!isAuto) {
+          dog.bubble.visible = true;
+          dog.bubble.position.y = 2.38 + Math.sin(safeNow * 0.008 + idx) * 0.14;
+        } else {
+          dog.bubble.visible = false;
+          dog.autoDigTimer -= dt;
+          if (dog.autoDigTimer <= 0) {
+            performDig(dog, true);
+          }
+        }
+      } else if (dog.state === "cooldown") {
+        dog.dashTimer = 0;
+        dog.dashRing.visible = false;
+        dog.timer -= dt;
+        if (dog.timer <= 0) {
+          pickNextDogTarget(dog);
+        }
+      }
+    }
+
+    for (let i = activeFX.length - 1; i >= 0; i--) {
+      const fx = activeFX[i];
+      fx.age += dt;
+      const t = fx.age / fx.life;
+      if (t >= 1) {
+        scene.remove(fx.mesh);
+        if (fx.tex) fx.tex.dispose();
+        if (fx.type === "dashStreak" && fx.mesh.material) fx.mesh.material.dispose();
+        activeFX.splice(i, 1);
+        continue;
+      }
+
+      if (fx.type === "dashStreak") {
+        fx.mesh.position.x += fx.vx * dt;
+        fx.mesh.position.y += fx.vy * dt;
+        fx.mesh.position.z += fx.vz * dt;
+        fx.mesh.scale.set(1 - t * 0.4, 1 - t * 0.5, Math.max(0.15, 1 - t * 0.7));
+        fx.mesh.material.opacity = Math.max(0, 0.78 * (1 - t));
+      } else if (fx.type === "digRing") {
+        const s = 1 + t * 2.2;
+        fx.mesh.scale.set(s, s, 1);
+        fx.mesh.material.opacity = Math.max(0, 0.85 * (1 - t));
+      } else if (fx.type === "particle") {
+        fx.mesh.position.x += fx.vx * dt;
+        fx.mesh.position.y += fx.vy * dt;
+        fx.mesh.position.z += fx.vz * dt;
+        fx.vy -= 12.0 * dt;
+        fx.mesh.rotation.x += 8 * dt;
+        fx.mesh.rotation.y += 8 * dt;
+        fx.mesh.scale.setScalar(Math.max(0.05, 1 - t));
+      } else if (fx.type === "item") {
+        fx.mesh.position.x += (fx.vx || 0) * dt;
+        fx.mesh.position.y += fx.vy * dt;
+        fx.mesh.position.z += (fx.vz || 0) * dt;
+        fx.vy -= 11.5 * dt;
+        fx.mesh.rotation.x += (fx.spin || 7) * dt;
+        fx.mesh.rotation.y += (fx.spin || 7) * dt;
+        fx.mesh.scale.setScalar(Math.max(0.05, 1 - t));
+      } else if (fx.type === "text") {
+        fx.mesh.position.y += fx.vy * dt;
+        fx.mesh.material.opacity = Math.max(0, 1 - Math.pow(t, 1.4));
+      }
+    }
+
+    if (activeStar) {
+      activeStar.elapsed += dt;
+      const st = activeStar.elapsed / activeStar.duration;
+      if (st >= 1) {
+        const idx = clickableObjects.indexOf(activeStar.hit);
+        if (idx !== -1) clickableObjects.splice(idx, 1);
+        scene.remove(activeStar.group);
+        activeStar = null;
+        nextStarTimer = getShootingStarSpawnInterval(state.luckLevel);
+      } else {
+        activeStar.group.position.x = activeStar.startX + (activeStar.endX - activeStar.startX) * st;
+        activeStar.group.position.y = activeStar.y + Math.sin(st * Math.PI * 2) * 0.45;
+        activeStar.group.children[0].rotation.z += dt * 4.5;
+        activeStar.group.children[1].rotation.x -= dt * 2.5;
+
+        if (state.autoCount > 0) {
+          for (let i = 0; i < Math.min(state.autoCount, dogs.length); i++) {
+            const d = dogs[i];
+            const dx = activeStar.group.position.x - d.root.position.x;
+            const dz = activeStar.group.position.z - d.root.position.z;
+            if (Math.hypot(dx, dz) < 3.6) {
+              d.starJumpAnim = 0.72;
+              d.starJumpHeight = Math.max(2.6, activeStar.group.position.y - 0.5);
+              d.root.rotation.y = Math.atan2(dx, dz);
+              collectShootingStar();
+              break;
+            }
+          }
+        }
+
+        if (activeStar) {
+          starPuffTimer -= dt;
+          if (starPuffTimer <= 0) {
+            starPuffTimer = 0.08;
+            spawnVoxelParticles(
+              {
+                x: activeStar.group.position.x + 0.6,
+                y: activeStar.group.position.y - 0.5,
+                z: activeStar.group.position.z
+              },
+              Math.random() > 0.4 ? 0xfef08a : 0x38bdf8,
+              2
+            );
+          }
+        }
+      }
+    } else {
+      nextStarTimer -= dt;
+      if (nextStarTimer <= 0) spawnShootingStar();
+    }
+
+    if (camState.introActive && !camState.isPreview) {
+      camState.introElapsed += dt;
+    }
+
+    const targetLook = new THREE.Vector3(camState.panX, 0.7, camState.panZ);
+    let targetPos;
+
+    if (camState.isPreview && dogs.length > 0) {
+      camState.previewTimer += dt;
+      if (camState.previewTimer >= 3.5) {
+        camState.previewTimer = 0;
+        camState.previewIndex = (camState.previewIndex + 1) % dogs.length;
+      }
+      camState.orbitAngle += dt * 0.65;
+      const focusDog = dogs[camState.previewIndex % dogs.length];
+      targetLook.set(focusDog.root.position.x, 0.9, focusDog.root.position.z);
+      targetPos = new THREE.Vector3(
+        focusDog.root.position.x + Math.sin(camState.orbitAngle) * 4.8,
+        3.4,
+        focusDog.root.position.z + Math.cos(camState.orbitAngle) * 4.8
+      );
+    } else {
+      const dist = getActiveZoomDistance();
+      if (camState.introActive && dogs.length > 0) {
+        const firstDog = dogs[0].root.position;
+        const introBlend = Math.min(1, camState.introElapsed / camState.introDuration);
+        const focusBlend = Math.pow(introBlend, 0.7);
+        targetLook.set(
+          THREE.MathUtils.lerp(firstDog.x, camState.panX, focusBlend),
+          THREE.MathUtils.lerp(0.95, 0.7, focusBlend),
+          THREE.MathUtils.lerp(firstDog.z, camState.panZ, focusBlend)
+        );
+        targetPos = new THREE.Vector3(
+          THREE.MathUtils.lerp(firstDog.x, camState.panX, focusBlend),
+          dist * THREE.MathUtils.lerp(0.52, 0.72, introBlend),
+          THREE.MathUtils.lerp(firstDog.z, camState.panZ, focusBlend) + dist * THREE.MathUtils.lerp(0.86, 0.92, introBlend)
+        );
+      } else {
+        targetPos = new THREE.Vector3(
+          camState.panX,
+          dist * 0.72,
+          camState.panZ + dist * 0.92
+        );
+      }
+    }
+
+    const lerpSpeed = camState.introActive ? 6.5 : 4.2;
+    camState.currentLook.lerp(targetLook, Math.min(1, dt * lerpSpeed));
+    camState.currentPos.lerp(targetPos, Math.min(1, dt * (lerpSpeed - 0.3)));
+
+    if (
+      Number.isFinite(camState.currentPos.x) &&
+      Number.isFinite(camState.currentPos.y) &&
+      Number.isFinite(camState.currentPos.z) &&
+      Number.isFinite(camState.currentLook.x) &&
+      Number.isFinite(camState.currentLook.y) &&
+      Number.isFinite(camState.currentLook.z)
+    ) {
+      camera.position.copy(camState.currentPos);
+      camera.lookAt(camState.currentLook);
+    }
+
+    renderer.render(scene, camera);
+  } catch (err) {
+    // 一時的なフレームエラーがあってもループを維持
+  }
+}
+
+function initGameOnce() {
+  if (loopRunning) return;
+  loopRunning = true;
+  if (dogs.length === 0) {
+    spawnDog(0);
+  }
+  camState.introActive = true;
+  camState.introElapsed = 0;
+  camState.manualZoomDistance = null;
+  const firstDogPos = dogs[0].root.position;
+  camState.currentLook.set(firstDogPos.x, 0.95, firstDogPos.z);
+  camState.currentPos.set(firstDogPos.x, 3.5 * 0.52, firstDogPos.z + 3.5 * 0.86);
+  camera.position.copy(camState.currentPos);
+  camera.lookAt(camState.currentLook);
+  updateHUD();
+  lastTime = performance.now();
+  renderer.render(scene, camera);
+  if (titleOverlay && !gameStarted && (!tutorialOverlay || !tutorialOverlay.classList.contains("active"))) {
+    titleOverlay.classList.add("active");
+  }
+  requestAnimationFrame(animate);
+}
+
+if (document.readyState === "complete" || document.readyState === "interactive") {
+  initGameOnce();
+} else {
+  window.addEventListener("DOMContentLoaded", initGameOnce, { once: true });
+  window.addEventListener("load", initGameOnce, { once: true });
+}

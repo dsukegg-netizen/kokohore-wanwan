@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>ここほれわんわんゲーム</title>
+
+  <!-- PWA / iOS Safari 用メタタグ -->
+  <meta name="description" content="推しのわんこたちと島を拡張して、ざくざくコイン＆流れ星をゲットする3Dボクセルゲーム！" />
+  <meta name="theme-color" content="#0b101b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ここほれわんわん" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="format-detection" content="telephone=no" />
+
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+
+  <!-- フォント & ライブラリ -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DotGothic16&family=Inter:wght@500;700;800&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <!-- 3Dボクセル描画キャンバス領域 -->
+  <div id="canvas-container"></div>
+
+  <!-- タイトル画面オーバーレイ -->
+  <div id="title-overlay" class="active">
+    <div class="trendy-title-card rounded-3xl p-6 sm:p-8 max-w-md w-full text-center text-[#e2e8f0]">
+      <div class="inline-flex items-center gap-1.5 viral-badge px-3 py-1 rounded-full text-[11px] font-extrabold tracking-widest text-[#7be0f5] mb-3">
+        <span>✦</span>
+        <span>3D VOXEL DIGGER</span>
+        <span>✦</span>
+      </div>
+      <h1 class="hero-title-gradient text-2xl sm:text-4xl font-extrabold mb-1.5 leading-tight tracking-tight">
+        ここほれわんわんゲーム
+      </h1>
+      <p class="text-xs sm:text-sm font-bold text-[#cbd5e1] mb-3">
+        ✦ 黄金の島をほりほり大冒険 ✦
+      </p>
+      <p class="text-xs sm:text-sm text-[#93a4bc] mb-6 leading-relaxed">
+        推しのわんこたちと島を拡張して、ざくざくコイン＆流れ星をゲットしよう！
+      </p>
+      <button type="button" id="title-start-btn" class="neon-cta-btn w-full py-3.5 px-6 rounded-2xl text-[#090e18] font-extrabold text-sm sm:text-base tracking-wide cursor-pointer">
+        ⚡ 今すぐほりほりスタート！
+      </button>
+    </div>
+  </div>
+
+  <!-- チュートリアル画面オーバーレイ -->
+  <div id="tutorial-overlay">
+    <div class="hud-card rounded-3xl p-5 sm:p-7 max-w-md w-full text-[#e2e8f0]">
+      <div class="text-xs font-extrabold text-[#5cc4d8] mb-1">あそびかた</div>
+      <h2 class="text-lg sm:text-xl font-extrabold text-[#d9aa4c] mb-4">チュートリアル</h2>
+      <ul class="space-y-2.5 text-xs sm:text-sm text-[#cbd5e1] mb-6 leading-relaxed">
+        <li>🐕 止まって「ここ！」が出た犬をタップするとコインを掘れるよ（ゴミに注意！）。</li>
+        <li>⭐ 流れ星が流れたらタップ（または自動掘り犬がジャンプキャッチ）で大チャンス！</li>
+        <li>🛒 ショップでコインの価値UPや仲間・自動掘りを増やして島を広げよう。</li>
+        <li>🔍 ドラッグで移動、ピンチや＋/−ボタンでズーム、プレビューボタンで観察もできるよ。</li>
+      </ul>
+      <button type="button" id="tutorial-done-btn" class="w-full py-3 px-6 rounded-2xl bg-[#3898ab] hover:bg-[#5cc4d8] text-[#0b101b] font-extrabold text-sm sm:text-base transition cursor-pointer">
+        ゲームスタート！
+      </button>
+    </div>
+  </div>
+
+  <!-- 詳しいゲーム説明（はてなボタン）モーダル -->
+  <div id="help-overlay" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <div class="hud-card rounded-3xl p-5 sm:p-7 max-w-lg w-full text-[#e2e8f0]">
+      <div class="flex items-center justify-between mb-3">
+        <div>
+          <div class="text-[11px] font-extrabold text-[#5cc4d8] tracking-wider">GAME GUIDE</div>
+          <h2 id="help-title" class="text-lg sm:text-xl font-extrabold text-[#d9aa4c]">ここほれわんわんゲーム 詳しい説明</h2>
+        </div>
+        <button type="button" id="help-close-x" aria-label="閉じる" class="w-8 h-8 rounded-full bg-[#1a2232] border border-[#2c3b57] text-[#cbd5e1] hover:border-[#d9aa4c] font-extrabold text-sm cursor-pointer">
+          ✕
+        </button>
+      </div>
+
+      <div class="help-scroll space-y-3 text-xs sm:text-sm text-[#cbd5e1] leading-relaxed mb-5">
+        <div class="bg-[#1a2232] border border-[#2c3b57] rounded-2xl p-3">
+          <div class="font-extrabold text-[#f3c65f] mb-1">🐕 基本のあそびかた</div>
+          <p>島を歩き回るわんこが止まって<span class="font-bold text-[#fde68a]">「ここ！」</span>の吹き出しを出したら、タップして地面を掘らせよう。コインが出ると所持金が増え、ゴミが出るとコインの価値の3倍ぶん減ってしまうよ。</p>
+        </div>
+
+        <div class="bg-[#1a2232] border border-[#2c3b57] rounded-2xl p-3">
+          <div class="font-extrabold text-[#7be0f5] mb-1">⭐ 流れ星イベント</div>
+          <p>ときどき夜空に流れ星が出現するよ。タップすると大量コインをゲット！<span class="font-bold text-[#5cc4d8]">自動掘り犬</span>がいれば、近くを通った流れ星をジャンプでキャッチしてくれるよ。</p>
+        </div>
+
+        <div class="bg-[#1a2232] border border-[#2c3b57] rounded-2xl p-3">
+          <div class="font-extrabold text-[#d9aa4c] mb-1">🛒 ショップの強化項目</div>
+          <ul class="space-y-1.5 list-disc list-inside">
+            <li><span class="font-bold text-[#e2e8f0]">コインの価値UP：</span>1回で掘れるコイン量が増えるよ（ゴミのダメージも増えるので注意）。</li>
+            <li><span class="font-bold text-[#e2e8f0]">+犬：</span>仲間が増えると同時に島がどんどん広くなるよ。</li>
+            <li><span class="font-bold text-[#5cc4d8]">+自動掘り：</span>スコップと水色マフラーのわんこが自動で掘ってくれるよ。</li>
+            <li><span class="font-bold text-[#e58a8a]">犬精度UP：</span>ゴミが出る確率を下げられるよ（最低2%まで）。</li>
+            <li><span class="font-bold text-[#d8be7e]">運UP：</span>流れ星が出やすくなり、もらえる報酬もアップ！</li>
+          </ul>
+        </div>
+
+        <div class="bg-[#1a2232] border border-[#2c3b57] rounded-2xl p-3">
+          <div class="font-extrabold text-[#6ee7b7] mb-1">🎮 カメラ・便利操作</div>
+          <ul class="space-y-1 list-disc list-inside">
+            <li><span class="font-bold text-[#e2e8f0]">ドラッグ：</span>島を移動して見渡せるよ。</li>
+            <li><span class="font-bold text-[#e2e8f0]">ピンチ / ホイール / ＋−ボタン：</span>ズーム調整ができるよ（<span class="font-bold">1x</span>で自動ズームに戻る）。</li>
+            <li><span class="font-bold text-[#e2e8f0]">プレビュー：</span>UIを隠してわんこをアップで観察できるよ（タップで戻る）。</li>
+          </ul>
+        </div>
+      </div>
+
+      <button type="button" id="help-close-btn" class="w-full py-2.5 px-6 rounded-2xl bg-[#3898ab] hover:bg-[#5cc4d8] text-[#0b101b] font-extrabold text-sm transition cursor-pointer">
+        とじる
+      </button>
+    </div>
+  </div>
+
+  <!-- WebGL/Three.js 失敗時のフォールバック表示 -->
+  <div id="fallback-banner" class="fixed inset-0 bg-[#0b101b] flex items-center justify-center p-4">
+    <div class="hud-card rounded-2xl p-5 max-w-md text-center text-[#d5dfed]">
+      <div class="text-lg font-extrabold text-[#d9aa4c] mb-2">3D表示を初期化できませんでした</div>
+      <p id="fallback-reason" class="text-xs text-[#93a4bc] mb-4">ブラウザの3D描画（WebGL）を再読み込みしてお試しください。</p>
+      <button type="button" id="retry-btn" class="px-4 py-2 rounded-xl bg-[#c99c42] text-[#0b101b] font-extrabold text-xs cursor-pointer">
+        再読み込み
+      </button>
+    </div>
+  </div>
+
+  <!-- 上部ステータス＆コントロールバー -->
+  <header id="top-hud" class="ui-layer fixed top-0 left-0 right-0 z-20 flex justify-between items-start gap-2 pointer-events-none">
+    <div class="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+      <div class="hud-card rounded-2xl px-3 py-1.5 sm:px-3.5 sm:py-2 flex items-center gap-2">
+        <span class="text-[#d9aa4c] text-sm sm:text-base">🪙</span>
+        <div class="leading-tight">
+          <div class="text-[10px] text-[#93a4bc] font-semibold">所持金</div>
+          <div id="val-money" class="text-sm sm:text-base font-extrabold text-[#e2e8f0] tabular-nums">10</div>
+        </div>
+      </div>
+
+      <div class="hud-card rounded-2xl px-3 py-1.5 sm:px-3.5 sm:py-2 flex items-center gap-2.5">
+        <div class="leading-tight">
+          <div class="text-[10px] text-[#93a4bc] font-semibold">コインの価値</div>
+          <div id="val-coin" class="text-xs sm:text-sm font-extrabold text-[#d9aa4c] tabular-nums">10</div>
+        </div>
+        <div class="h-6 w-px bg-[#253147]"></div>
+        <div class="leading-tight">
+          <div class="text-[10px] text-[#93a4bc] font-semibold">自己ベスト</div>
+          <div id="val-best" class="text-xs sm:text-sm font-extrabold text-[#6ee7b7] tabular-nums">10</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+      <div class="hud-card rounded-2xl px-3 py-1.5 sm:px-3.5 sm:py-2 flex items-center gap-2.5">
+        <div class="leading-tight text-center">
+          <div class="text-[10px] text-[#93a4bc] font-semibold">犬</div>
+          <div id="val-dogs" class="text-xs sm:text-sm font-extrabold text-[#ebd093] tabular-nums">1</div>
+        </div>
+        <div class="h-6 w-px bg-[#253147]"></div>
+        <div class="leading-tight text-center">
+          <div class="text-[10px] text-[#8ba4c4] font-semibold">自動</div>
+          <div id="val-auto" class="text-xs sm:text-sm font-extrabold text-[#5cc4d8] tabular-nums">0</div>
+        </div>
+      </div>
+
+      <button type="button" id="mute-btn" aria-label="音声切替" class="hud-card pointer-events-auto rounded-2xl px-3 py-2 sm:px-3.5 sm:py-2.5 text-xs font-extrabold text-[#d5dfed] hover:bg-[#1a2232] transition cursor-pointer flex items-center gap-1.5">
+        <span id="mute-icon">🔊</span>
+        <span id="mute-label" class="hidden sm:inline">ON</span>
+      </button>
+
+      <button type="button" id="help-btn" aria-label="ゲームの詳しい説明" title="ゲームの詳しい説明" class="hud-card pointer-events-auto rounded-2xl w-9 h-9 sm:w-10 sm:h-10 text-sm sm:text-base font-extrabold text-[#5cc4d8] hover:bg-[#1a2232] hover:border-[#5cc4d8] transition cursor-pointer flex items-center justify-center">
+        ？
+      </button>
+
+      <button type="button" id="preview-btn" aria-label="プレビューモード" class="hud-card pointer-events-auto rounded-2xl px-2.5 py-2 sm:px-3 sm:py-2.5 text-[11px] sm:text-xs font-extrabold text-[#d9aa4c] hover:bg-[#1a2232] transition cursor-pointer">
+        プレビュー
+      </button>
+    </div>
+  </header>
+
+  <!-- プレビューモード中に右下へ薄く表示される案内 -->
+  <div id="preview-hint" class="fixed right-5 z-30 pointer-events-none opacity-0 text-[#cbd5e1]/80 bg-[#121722]/90 border border-[#253147] px-3 py-1 rounded-full text-xs sm:text-sm font-bold">
+    タップで戻る
+  </div>
+
+  <!-- 下部開閉式ショップ＆手動ズームボタン -->
+  <footer id="bottom-dock" class="ui-layer fixed left-0 right-0 z-20 pointer-events-none">
+    <div class="max-w-3xl mx-auto flex flex-col items-center pointer-events-none">
+      <div class="w-full flex items-end justify-between mb-1">
+        <div class="w-9"></div>
+        <button type="button" id="shop-toggle-btn" class="pointer-events-auto rounded-full px-5 py-2 text-xs sm:text-sm font-extrabold tracking-wide flex items-center gap-2 cursor-pointer">
+          <span>🛒</span>
+          <span id="shop-toggle-label">ショップを開く</span>
+        </button>
+        <div id="zoom-controls" aria-label="手動ズーム操作">
+          <button type="button" id="zoom-in-btn" class="zoom-btn" aria-label="ズームイン" title="ズームイン">+</button>
+          <button type="button" id="zoom-out-btn" class="zoom-btn" aria-label="ズームアウト" title="ズームアウト">−</button>
+          <button type="button" id="zoom-reset-btn" class="zoom-btn reset-btn" aria-label="ズームリセット" title="自動ズームに戻す">1x</button>
+        </div>
+      </div>
+
+      <div id="shop-panel" class="collapsed pointer-events-auto w-full rounded-2xl p-2 sm:p-3">
+        <div class="flex sm:grid sm:grid-cols-5 gap-2 overflow-x-auto no-scrollbar">
+          <button type="button" id="btn-coin" class="upgrade-card min-w-[88px] flex-1 rounded-xl p-2 sm:p-2.5 flex flex-col items-center justify-between text-center cursor-pointer">
+            <div class="text-[11px] sm:text-xs font-extrabold text-[#e2e8f0] leading-tight whitespace-nowrap">コインの価値UP</div>
+            <div class="text-[10px] sm:text-[11px] font-bold text-[#d9aa4c] mt-0.5">+10</div>
+            <div id="price-coin" class="mt-1.5 px-2 py-0.5 rounded-lg bg-[#0b101b] text-[#d9aa4c] border border-[#b58833]/35 text-[11px] sm:text-xs font-extrabold tabular-nums w-full">100</div>
+          </button>
+
+          <button type="button" id="btn-dog" class="upgrade-card min-w-[88px] flex-1 rounded-xl p-2 sm:p-2.5 flex flex-col items-center justify-between text-center cursor-pointer">
+            <div class="text-[11px] sm:text-xs font-extrabold text-[#e2e8f0] leading-tight whitespace-nowrap">+犬</div>
+            <div id="sub-dog" class="text-[10px] sm:text-[11px] font-bold text-[#93a4bc] mt-0.5">1匹</div>
+            <div id="price-dog" class="mt-1.5 px-2 py-0.5 rounded-lg bg-[#0b101b] text-[#d9aa4c] border border-[#b58833]/35 text-[11px] sm:text-xs font-extrabold tabular-nums w-full">700</div>
+          </button>
+
+          <button type="button" id="btn-auto" class="upgrade-card min-w-[88px] flex-1 rounded-xl p-2 sm:p-2.5 flex flex-col items-center justify-between text-center cursor-pointer">
+            <div class="text-[11px] sm:text-xs font-extrabold text-[#5cc4d8] leading-tight whitespace-nowrap">+自動掘り</div>
+            <div id="sub-auto" class="text-[10px] sm:text-[11px] font-bold text-[#8ba4c4] mt-0.5">0匹</div>
+            <div id="price-auto" class="mt-1.5 px-2 py-0.5 rounded-lg bg-[#0b101b] text-[#5cc4d8] border border-[#3898ab]/35 text-[11px] sm:text-xs font-extrabold tabular-nums w-full">2,500</div>
+          </button>
+
+          <button type="button" id="btn-acc" class="upgrade-card min-w-[88px] flex-1 rounded-xl p-2 sm:p-2.5 flex flex-col items-center justify-between text-center cursor-pointer">
+            <div class="text-[11px] sm:text-xs font-extrabold text-[#e2e8f0] leading-tight whitespace-nowrap">犬精度UP</div>
+            <div id="sub-acc" class="text-[10px] sm:text-[11px] font-bold text-[#e58a8a] mt-0.5">ゴミ25%</div>
+            <div id="price-acc" class="mt-1.5 px-2 py-0.5 rounded-lg bg-[#0b101b] text-[#d9aa4c] border border-[#b58833]/35 text-[11px] sm:text-xs font-extrabold tabular-nums w-full">50</div>
+          </button>
+
+          <button type="button" id="btn-luck" class="upgrade-card min-w-[88px] flex-1 rounded-xl p-2 sm:p-2.5 flex flex-col items-center justify-between text-center cursor-pointer">
+            <div class="text-[11px] sm:text-xs font-extrabold text-[#e2e8f0] leading-tight whitespace-nowrap">運UP</div>
+            <div id="sub-luck" class="text-[10px] sm:text-[11px] font-bold text-[#d8be7e] mt-0.5">★Lv.1</div>
+            <div id="price-luck" class="mt-1.5 px-2 py-0.5 rounded-lg bg-[#0b101b] text-[#d9aa4c] border border-[#b58833]/35 text-[11px] sm:text-xs font-extrabold tabular-nums w-full">200</div>
+          </button>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
